@@ -10,6 +10,12 @@ import glob
 import json
 import time
 
+def _obj(d, key):
+    """d[key] if it is a dict, else {} (caches hold explicit nulls)."""
+    v = d.get(key) if isinstance(d, dict) else None
+    return v if isinstance(v, dict) else {}
+
+
 def format_tokens(t):
     if not t or t <= 0:
         return "0"
@@ -39,12 +45,12 @@ def get_claude_stats():
     except Exception:
         return None
 
-    rl = data.get("rate_limits", {})
-    five = rl.get("five_hour", {})
-    seven = rl.get("seven_day", {})
-    ctx = data.get("context_window", {})
-    cache = data.get("prompt_cache", {})
-    cost = data.get("cost", {})
+    rl = _obj(data, "rate_limits")
+    five = _obj(rl, "five_hour")
+    seven = _obj(rl, "seven_day")
+    ctx = _obj(data, "context_window")
+    cache = _obj(data, "prompt_cache")
+    cost = _obj(data, "cost")
 
     five_used = five.get("used_percentage")
     five_resets_at = five.get("resets_at")
@@ -61,7 +67,7 @@ def get_claude_stats():
 
     return {
         "agent": "claude",
-        "model": data.get("model", {}).get("display_name", "unknown"),
+        "model": _obj(data, "model").get("display_name", "unknown"),
         "quota": {
             "five_hour_used_pct": round(five_used, 1) if five_used is not None else None,
             "five_hour_remaining_pct": round(100 - five_used, 1) if five_used is not None else None,
@@ -92,11 +98,11 @@ def get_agy_stats():
     except Exception:
         return None
 
-    quota = data.get("quota", {})
-    g5h = quota.get("gemini-5h", {})
-    gweek = quota.get("gemini-weekly", {})
-    ctx = data.get("context_window", {})
-    current_usage = ctx.get("current_usage", {})
+    quota = _obj(data, "quota")
+    g5h = _obj(quota, "gemini-5h")
+    gweek = _obj(quota, "gemini-weekly")
+    ctx = _obj(data, "context_window")
+    current_usage = _obj(ctx, "current_usage")
 
     five_rem = g5h.get("remaining_fraction")
     five_rem_pct = round(five_rem * 100, 1) if five_rem is not None else None
@@ -107,7 +113,7 @@ def get_agy_stats():
 
     return {
         "agent": "antigravity",
-        "model": data.get("model", {}).get("display_name") or data.get("model", {}).get("id", "unknown"),
+        "model": _obj(data, "model").get("display_name") or _obj(data, "model").get("id", "unknown"),
         "quota": {
             "five_hour_remaining_pct": five_rem_pct,
             "five_hour_resets_in": format_duration(int(five_sec)) if five_sec is not None else None,
@@ -157,7 +163,7 @@ def get_codex_stats():
                     if '"token_count"' in line:
                         try:
                             data = json.loads(line)
-                            if data.get("type") == "event_msg" and data.get("payload", {}).get("type") == "token_count":
+                            if data.get("type") == "event_msg" and _obj(data, "payload").get("type") == "token_count":
                                 latest_token_event = data["payload"]
                         except Exception:
                             pass
@@ -169,11 +175,11 @@ def get_codex_stats():
     if not latest_token_event:
         return { "agent": "codex", "model": model }
 
-    rl = latest_token_event.get("rate_limits", {})
-    prim = rl.get("primary", {})
-    sec = rl.get("secondary", {})
-    info = latest_token_event.get("info", {})
-    usage = info.get("total_token_usage", {})
+    rl = _obj(latest_token_event, "rate_limits")
+    prim = _obj(rl, "primary")
+    sec = _obj(rl, "secondary")
+    info = _obj(latest_token_event, "info")
+    usage = _obj(info, "total_token_usage")
 
     prim_used = prim.get("used_percent")
     prim_reset = prim.get("resets_at")
@@ -253,7 +259,7 @@ def get_kimi_stats():
     if not latest_usage:
         return { "agent": "kimi", "model": model, "provider": provider, "billing": "direct_api" }
 
-    u = latest_usage.get("usage", {})
+    u = _obj(latest_usage, "usage")
     cache_read = u.get("inputCacheRead", 0)
     cache_creation = u.get("inputCacheCreation", 0)
     input_other = u.get("inputOther", 0)
@@ -276,21 +282,33 @@ def get_kimi_stats():
         },
     }
 
+COLLECTORS = (
+    ("claude", ("claude",), get_claude_stats),
+    ("antigravity", ("antigravity", "agy"), get_agy_stats),
+    ("codex", ("codex",), get_codex_stats),
+    ("kimi", ("kimi",), get_kimi_stats),
+)
+
+
 def collect_all_stats(filter_agent=None):
+    """Stats per agent; one broken cache yields an "error" entry, never a failed call."""
     stats = {}
-    if not filter_agent or filter_agent in ("all", "claude"):
-        stats["claude"] = get_claude_stats()
-    if not filter_agent or filter_agent in ("all", "antigravity", "agy"):
-        stats["antigravity"] = get_agy_stats()
-    if not filter_agent or filter_agent in ("all", "codex"):
-        stats["codex"] = get_codex_stats()
-    if not filter_agent or filter_agent in ("all", "kimi"):
-        stats["kimi"] = get_kimi_stats()
+    for key, names, fn in COLLECTORS:
+        if filter_agent and filter_agent != "all" and filter_agent not in names:
+            continue
+        try:
+            stats[key] = fn()
+        except Exception as e:
+            stats[key] = {"agent": key, "error": f"{type(e).__name__}: {e}"}
     return stats
 
 def print_cli_output():
     stats = collect_all_stats()
     print("\033[1;36m=== Agent Quota & Prompt-Cache Monitor ===\033[0m\n")
+    for key, s in list(stats.items()):
+        if s and "error" in s:
+            print(f"\033[31m[ {key} ] unreadable telemetry: {s['error']}\033[0m\n")
+            stats[key] = None
 
     # Claude
     claude = stats.get("claude")
@@ -355,11 +373,11 @@ def print_cli_output():
             color5 = "\033[32m" if rem5 and rem5 > 30 else ("\033[33m" if rem5 and rem5 > 15 else "\033[31m")
             print(f"  5h Limit:       {color5}{rem5}% remaining\033[0m (resets in {res5})")
             print(f"  7d Limit:       {rem7}% remaining (resets in {res7})")
-            c = codex.get("prompt_cache", {})
+            c = _obj(codex, "prompt_cache")
             cached = c.get("cached_tokens", 0)
             warm_str = "\033[32mWARM\033[0m" if c.get("warm") else "\033[2mCOLD\033[0m"
             print(f"  Prompt Cache:   {warm_str} ({format_tokens(cached)} cached)")
-            ctx = codex.get("context_window", {})
+            ctx = _obj(codex, "context_window")
             print(f"  Max Context:    {format_tokens(ctx.get('max_tokens'))}")
         else:
             print(f"  Status:         A2A-ready (delegation supported)")
@@ -373,7 +391,7 @@ def print_cli_output():
         b = kimi.get("billing", "direct_api")
         print(f"  Model:          {m}")
         print(f"  Billing:        {b}")
-        c = kimi.get("prompt_cache", {})
+        c = _obj(kimi, "prompt_cache")
         warm_str = "\033[32mWARM\033[0m" if c.get("warm") else "\033[2mCOLD\033[0m"
         print(f"  Prompt Cache:   {warm_str} ({format_tokens(c.get('cached_tokens', 0))} cached)")
         lt = kimi.get("last_turn")
@@ -419,7 +437,7 @@ def handle_mcp_line(line):
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
-                "protocolVersion": req.get("params", {}).get("protocolVersion", "2024-11-05"),
+                "protocolVersion": _obj(req, "params").get("protocolVersion", "2024-11-05"),
                 "capabilities": { "tools": {} },
                 "serverInfo": {
                     "name": "agent-quota",
