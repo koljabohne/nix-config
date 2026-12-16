@@ -5,3 +5,4 @@
 /config.local.toml
 /.claude/
 result
+__pycache__/
