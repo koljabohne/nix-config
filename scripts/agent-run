@@ -49,7 +49,11 @@ JOBS = os.path.join(STATE, "jobs")
 MAX_DEPTH = int(os.environ.get("AGENT_RUN_MAX_DEPTH", "2"))
 DEPTH = int(os.environ.get("AGENT_RUN_DEPTH", "0"))
 ARG_LIMIT = 100_000  # longer prompts go through a file (MAX_ARG_STRLEN is 128 KiB)
-PROVIDERS = ("claude", "codex", "agy", "kimi")
+ALL_PROVIDERS = ("claude", "codex", "agy", "kimi")
+# AGENT_RUN_PROVIDERS narrows what this server offers (comma-separated), e.g. a Claude session runs its own
+# Claude agents natively and delegates only the other providers.
+_offered = {p.strip() for p in os.environ.get("AGENT_RUN_PROVIDERS", "").split(",") if p.strip()}
+PROVIDERS = tuple(p for p in ALL_PROVIDERS if not _offered or p in _offered)
 ALIASES = {"antigravity": "agy", "gemini": "agy", "openai": "codex", "gpt": "codex", "anthropic": "claude", "moonshot": "kimi"}
 QUOTA_KEY = {"claude": "claude", "codex": "codex", "agy": "antigravity", "kimi": "kimi"}
 EXHAUSTED_FILE = os.path.join(STATE, "exhausted.json")
@@ -91,6 +95,8 @@ def parse_duration(s):
 def provider_name(p):
     p = (p or "").strip().lower()
     p = ALIASES.get(p, p)
+    if p in ALL_PROVIDERS and p not in PROVIDERS:
+        raise ValueError(f"provider '{p}' is not offered here (choose {', '.join(PROVIDERS)})")
     if p not in PROVIDERS:
         raise ValueError(f"unknown provider '{p}' (choose {', '.join(PROVIDERS)})")
     return p
@@ -218,8 +224,8 @@ def build_command(provider, prompt, cwd, model, readonly, out_file):
         if model:
             cmd += ["--model", model]
         cmd += ["-p", prompt]
-    else:  # kimi — same plan-mode problem; read-only relies on READONLY_PREAMBLE
-        cmd = ["kimi", "--auto", "-p", prompt]
+    else:  # kimi — -p cannot be combined with --auto/--yolo; read-only relies on READONLY_PREAMBLE
+        cmd = ["kimi", "-p", prompt]
         if model:
             cmd += ["-m", model]
     return cmd

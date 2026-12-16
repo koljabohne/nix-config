@@ -22,5 +22,7 @@ provider: {
   delegate = {
     command = "${hostVars.home}/.local/bin/agent-run";
     args = [ "--mcp" ];
+    # Claude starts its own Claude agents natively; its bridge offers only the other providers.
+    env = if provider == "claude" then { AGENT_RUN_PROVIDERS = "codex,agy,kimi"; } else { };
   };
 }

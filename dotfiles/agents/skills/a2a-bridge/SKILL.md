@@ -1,6 +1,6 @@
 ---
 name: a2a-bridge
-description: Inter-agent collaboration across providers (Claude, Codex, Antigravity/Gemini, Kimi) — A2A 1.0 messages to running peers and headless cross-provider subagents via `delegate_*`. Loads when the user mentions a2a, peers, another agent, inbox, broadcast/FYI, delegating to Codex/Gemini/Kimi/Claude, a second opinion from another model, or running low on quota.
+description: Inter-agent collaboration across providers (Claude, Codex, Antigravity/Gemini, Kimi) — A2A 1.0 messages to running peers and headless cross-provider subagents via `delegate_*`. Loads when the user mentions a2a, peers, another agent, inbox, broadcast/FYI, delegating to Codex/Gemini/Kimi, a second opinion from another model, or running low on quota.
 license: MIT
 ---
 
@@ -28,7 +28,8 @@ delegate_wait(job_id, wait_s=240)                     # call again while state =
 delegate_list() / delegate_cancel(job_id)
 ```
 
-- Providers: `claude` (Anthropic), `codex` (OpenAI), `agy` (Google Gemini, 1M context — good for huge diffs/logs), `kimi` (Moonshot).
+- Providers: `codex` (OpenAI), `agy` (Google Gemini, 1M context — good for huge diffs/logs), `kimi` (Moonshot), and `claude` (Anthropic) for non-Claude sessions. A Claude session starts Claude agents natively with its own Agent tool; its bridge does not offer `claude`. `delegate_providers()` lists what this session may use.
+- A project's own rules on which provider does what (e.g. its agent workflow doc) take precedence over this skill.
 - The subagent sees **none** of your conversation. Write `task` like a brief for a new colleague: goal, relevant files/paths, constraints (don't commit, files not to touch), what to return and in which format.
 - `readonly=true` for reviews and research (plan / read-only mode). Without it the subagent may edit files in `dir` — never run two writers on the same files.
 - Start independent jobs back to back, then wait on each: they run in parallel.
@@ -47,7 +48,7 @@ delegate_list() / delegate_cancel(job_id)
 
 ### Inbound — every turn
 
-Claude gets its inbox injected by a hook before each prompt; messages marked *reply/FYI* answer a request you sent and need no `a2a_complete_task`. Idle agents are woken by a tty nudge only inside tmux (interactive CLIs start in tmux via `agent-tmux`); **call `a2a_inbox()` at the start of each turn** if no hook delivered messages. For each open request:
+Claude gets its inbox injected by a hook before each prompt; messages marked *reply/FYI* answer a request you sent and need no `a2a_complete_task`. Idle agents are woken by a tty nudge only inside tmux (start agents in tmux via `agent-session` or `agent-tmux <cli>`; plain `claude` in your shell runs without tmux); **call `a2a_inbox()` at the start of each turn** if no hook delivered messages. For each open request:
 
 - **FYI** → mention it to the user, `a2a_complete_task(task_id, "acknowledged")`.
 - **Quick question** (≤2 file reads) → answer right away with `a2a_complete_task`.
