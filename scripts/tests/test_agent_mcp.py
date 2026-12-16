@@ -20,8 +20,10 @@ RUN = os.path.join(HERE, "..", "agent-run")
 
 
 class Server:
-    def __init__(self, script, home):
+    def __init__(self, script, home, env_extra=None):
         env = dict(os.environ, HOME=home, XDG_STATE_HOME=os.path.join(home, "state"))
+        if env_extra:
+            env.update(env_extra)
         self.p = subprocess.Popen([sys.executable, script, "--mcp"], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
         self.send({"jsonrpc": "2.0", "id": 0, "method": "initialize",
@@ -91,6 +93,117 @@ class QuotaTest(unittest.TestCase):
             data = json.loads(r["result"]["content"][0]["text"])
             self.assertEqual(data["claude"]["quota"]["five_hour_remaining_pct"], 60)
             self.assertIn("error", data["antigravity"])
+        finally:
+            s.close()
+
+    def _make_fake_agy(self, script_body):
+        bin_dir = os.path.join(self.home, "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        path = os.path.join(bin_dir, "agy")
+        with open(path, "w") as f:
+            f.write(script_body)
+        os.chmod(path, 0o755)
+        return {"PATH": bin_dir + os.pathsep + os.environ["PATH"]}
+
+    def test_expired_agy_reset_time_falls_back_to_100_when_live_usage_unavailable(self):
+        cache_path = os.path.join(self.home, ".gemini/antigravity-cli/quota_cache.json")
+        write(cache_path, {
+            "model": {"display_name": "Gemini 4 Neon (High)"},
+            "quota": {
+                "gemini-5h": {
+                    "remaining_fraction": 0,
+                    "reset_time": "2020-01-01T00:00:00Z",
+                    "reset_in_seconds": 3600,
+                },
+                "gemini-weekly": {
+                    "remaining_fraction": 0.42,
+                    "reset_time": "2099-01-01T00:00:00Z",
+                    "reset_in_seconds": 7200,
+                },
+            },
+        })
+        env = self._make_fake_agy("#!/bin/sh\nexit 1\n")
+        s = Server(QUOTA, self.home, env_extra=env)
+        try:
+            s.call(1, "get_quota", {"agent": "antigravity"})
+            data = json.loads(s.recv(10)["result"]["content"][0]["text"])
+            q = data["antigravity"]["quota"]
+            self.assertEqual(q["five_hour_remaining_pct"], 100.0)
+            self.assertEqual(q["weekly_remaining_pct"], 42.0)
+        finally:
+            s.close()
+
+        # Also verify delegate_providers no longer reports agy as exhausted.
+        d = Server(RUN, self.home, env_extra=env)
+        try:
+            d.call(1, "delegate_providers")
+            provs = {p["provider"]: p for p in json.loads(d.recv(10)["result"]["content"][0]["text"])}
+            self.assertEqual(provs["agy"]["five_hour_remaining_pct"], 100.0)
+            self.assertIsNone(provs["agy"]["exhausted"])
+        finally:
+            d.close()
+
+    def test_stale_agy_cache_refreshes_live_and_caches_result(self):
+        cache_path = os.path.join(self.home, ".gemini/antigravity-cli/quota_cache.json")
+        write(cache_path, {
+            "model": {"display_name": "Gemini 4 Neon (High)"},
+            "quota": {
+                "gemini-5h": {"remaining_fraction": 0, "reset_time": "2020-01-01T00:00:00Z"},
+                "gemini-weekly": {"remaining_fraction": 0.118, "reset_time": "2020-01-01T00:00:00Z"},
+            },
+        })
+        old = time.time() - 3600
+        os.utime(cache_path, (old, old))
+        count_file = os.path.join(self.home, "agy_calls.txt")
+        fake_resp = json.dumps({
+            "status": "SUCCESS",
+            "command": {"name": "usage", "data": {"groups": [{
+                "name": "Gemini Models",
+                "buckets": [
+                    {"id": "gemini-5h", "remaining_fraction": 0.98, "reset_time": "2099-01-01T05:00:00Z"},
+                    {"id": "gemini-weekly", "remaining_fraction": 0.82, "reset_time": "2099-01-07T00:00:00Z"},
+                ],
+            }]}},
+        })
+        env = self._make_fake_agy(
+            f"#!/bin/sh\necho call >> '{count_file}'\nprintf '%s\\n' '{fake_resp}'\n"
+        )
+        s = Server(QUOTA, self.home, env_extra=env)
+        try:
+            for rid in (1, 2):
+                s.call(rid, "get_quota", {"agent": "antigravity"})
+                data = json.loads(s.recv(10)["result"]["content"][0]["text"])
+                q = data["antigravity"]["quota"]
+                self.assertEqual(q["five_hour_remaining_pct"], 98.0)
+                self.assertEqual(q["weekly_remaining_pct"], 82.0)
+        finally:
+            s.close()
+        with open(count_file) as f:
+            self.assertEqual(len(f.readlines()), 1)
+
+    def test_agy_live_usage_works_without_quota_cache_when_logged_in(self):
+        agy_dir = os.path.join(self.home, ".gemini/antigravity-cli")
+        write(os.path.join(agy_dir, "settings.json"), {"model": "Gemini 4 Neon (High)"})
+        with open(os.path.join(agy_dir, "antigravity-oauth-token"), "w") as f:
+            f.write("token")
+        fake_resp = json.dumps({
+            "status": "SUCCESS",
+            "command": {"name": "usage", "data": {"groups": [{
+                "name": "Gemini Models",
+                "buckets": [
+                    {"id": "gemini-5h", "remaining_fraction": 0.95, "reset_time": "2099-01-01T05:00:00Z"},
+                    {"id": "gemini-weekly", "remaining_fraction": 0.77, "reset_time": "2099-01-07T00:00:00Z"},
+                ],
+            }]}},
+        })
+        env = self._make_fake_agy(f"#!/bin/sh\nprintf '%s\\n' '{fake_resp}'\n")
+        s = Server(QUOTA, self.home, env_extra=env)
+        try:
+            s.call(1, "get_quota", {"agent": "antigravity"})
+            data = json.loads(s.recv(10)["result"]["content"][0]["text"])
+            self.assertEqual(data["antigravity"]["model"], "Gemini 4 Neon (High)")
+            self.assertEqual(data["antigravity"]["quota"]["five_hour_remaining_pct"], 95.0)
+            self.assertEqual(data["antigravity"]["quota"]["weekly_remaining_pct"], 77.0)
         finally:
             s.close()
 

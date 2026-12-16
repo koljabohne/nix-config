@@ -9,6 +9,13 @@ import os
 import glob
 import json
 import time
+import datetime
+import shutil
+import subprocess
+
+AGY_CACHE_TTL = int(os.environ.get("AGENT_QUOTA_AGY_TTL", "180"))
+AGY_USAGE_TIMEOUT = 10
+_agy_usage_fail_until = 0.0
 
 def _obj(d, key):
     """d[key] if it is a dict, else {} (caches hold explicit nulls)."""
@@ -88,37 +95,179 @@ def get_claude_stats():
         "cost_usd": cost.get("total_cost_usd"),
     }
 
-def get_agy_stats():
-    path = os.path.expanduser("~/.gemini/antigravity-cli/quota_cache.json")
-    if not os.path.exists(path):
+def _parse_iso_ts(val):
+    if not isinstance(val, str) or not val:
         return None
     try:
-        with open(path) as f:
-            data = json.load(f)
+        s = val[:-1] + "+00:00" if val.endswith("Z") else val
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
     except Exception:
         return None
 
-    quota = _obj(data, "quota")
+
+def _agy_quota_expired(quota, now):
+    if not isinstance(quota, dict):
+        return False
+    for key in ("gemini-5h", "gemini-weekly"):
+        ts = _parse_iso_ts(_obj(quota, key).get("reset_time"))
+        if ts is not None and ts <= now:
+            return True
+    return False
+
+
+def _agy_bucket_stats(bucket, now):
+    rem = bucket.get("remaining_fraction")
+    rem_pct = round(rem * 100, 1) if rem is not None else None
+    reset_ts = _parse_iso_ts(bucket.get("reset_time"))
+    if reset_ts is not None:
+        if reset_ts <= now:
+            rem_pct = 100.0 if rem_pct is not None else None
+            rem_sec = 0
+        else:
+            rem_sec = int(reset_ts - now)
+    else:
+        raw_sec = bucket.get("reset_in_seconds")
+        rem_sec = max(0, int(raw_sec)) if raw_sec is not None else None
+    return rem_pct, rem_sec
+
+
+def _fetch_agy_usage(usage_cache_path):
+    """Query `agy usage --json` live and cache the quota buckets."""
+    global _agy_usage_fail_until
+    now = time.time()
+    if now < _agy_usage_fail_until or not shutil.which("agy"):
+        return None
+    try:
+        proc = subprocess.run(
+            ["agy", "usage", "--json"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=AGY_USAGE_TIMEOUT,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            _agy_usage_fail_until = now + 60
+            return None
+        payload = json.loads(proc.stdout)
+        groups = _obj(_obj(payload, "command"), "data").get("groups")
+        if not isinstance(groups, list):
+            _agy_usage_fail_until = now + 60
+            return None
+        quota = {}
+        for g in groups:
+            if not isinstance(g, dict):
+                continue
+            for b in g.get("buckets") or []:
+                if isinstance(b, dict) and b.get("id"):
+                    entry = {"remaining_fraction": b.get("remaining_fraction")}
+                    if b.get("reset_time"):
+                        entry["reset_time"] = b["reset_time"]
+                    quota[b["id"]] = entry
+        if not quota:
+            _agy_usage_fail_until = now + 60
+            return None
+        try:
+            os.makedirs(os.path.dirname(usage_cache_path), exist_ok=True)
+            tmp = f"{usage_cache_path}.{os.getpid()}.tmp"
+            with open(tmp, "w") as f:
+                json.dump({"fetched_at": time.time(), "quota": quota}, f)
+            os.replace(tmp, usage_cache_path)
+        except Exception:
+            pass
+        return quota
+    except Exception:
+        _agy_usage_fail_until = now + 60
+        return None
+
+
+def get_agy_stats():
+    agy_dir = os.path.expanduser("~/.gemini/antigravity-cli")
+    cache_path = os.path.join(agy_dir, "quota_cache.json")
+    usage_cache_path = os.path.join(agy_dir, "usage_cache.json")
+    oauth_path = os.path.join(agy_dir, "antigravity-oauth-token")
+
+    now = time.time()
+    data = None
+    cache_ts = None
+    if os.path.exists(cache_path):
+        try:
+            cache_ts = os.path.getmtime(cache_path)
+            with open(cache_path) as f:
+                data = json.load(f)
+        except Exception:
+            data = None
+            cache_ts = None
+
+    usage_quota = None
+    usage_ts = None
+    if os.path.exists(usage_cache_path):
+        try:
+            with open(usage_cache_path) as f:
+                u = json.load(f)
+            if isinstance(u, dict) and isinstance(u.get("quota"), dict):
+                usage_quota = u["quota"]
+                usage_ts = float(u.get("fetched_at") or os.path.getmtime(usage_cache_path))
+        except Exception:
+            usage_quota = None
+            usage_ts = None
+
+    if data is None and usage_quota is None and not os.path.exists(oauth_path):
+        return None
+
+    status_quota = _obj(data, "quota") if data is not None else None
+    quota = status_quota
+    quota_ts = cache_ts
+    if usage_quota is not None and (quota is None or (usage_ts or 0) > (quota_ts or 0)):
+        quota = usage_quota
+        quota_ts = usage_ts
+
+    needs_refresh = (
+        quota is None
+        or (quota_ts is not None and (now - quota_ts) > AGY_CACHE_TTL)
+        or _agy_quota_expired(quota, now)
+    )
+    if needs_refresh:
+        live = _fetch_agy_usage(usage_cache_path)
+        if live is not None:
+            quota = live
+            now = time.time()
+
+    if data is None and quota is None:
+        return None
+
+    quota = quota or {}
     g5h = _obj(quota, "gemini-5h")
     gweek = _obj(quota, "gemini-weekly")
     ctx = _obj(data, "context_window")
     current_usage = _obj(ctx, "current_usage")
 
-    five_rem = g5h.get("remaining_fraction")
-    five_rem_pct = round(five_rem * 100, 1) if five_rem is not None else None
-    five_sec = g5h.get("reset_in_seconds")
+    five_rem_pct, five_sec = _agy_bucket_stats(g5h, now)
+    week_rem_pct, week_sec = _agy_bucket_stats(gweek, now)
 
-    week_rem = gweek.get("remaining_fraction")
-    week_rem_pct = round(week_rem * 100, 1) if week_rem is not None else None
+    model = _obj(data, "model").get("display_name") or _obj(data, "model").get("id")
+    if not model:
+        try:
+            with open(os.path.join(agy_dir, "settings.json")) as f:
+                model = json.load(f).get("model")
+        except Exception:
+            model = None
+
+    res_quota = {
+        "five_hour_remaining_pct": five_rem_pct,
+        "five_hour_resets_in": format_duration(five_sec) if five_sec is not None else None,
+        "weekly_remaining_pct": week_rem_pct,
+    }
+    if week_sec is not None:
+        res_quota["weekly_resets_in"] = format_duration(week_sec)
 
     return {
         "agent": "antigravity",
-        "model": _obj(data, "model").get("display_name") or _obj(data, "model").get("id", "unknown"),
-        "quota": {
-            "five_hour_remaining_pct": five_rem_pct,
-            "five_hour_resets_in": format_duration(int(five_sec)) if five_sec is not None else None,
-            "weekly_remaining_pct": week_rem_pct,
-        },
+        "model": model or "unknown",
+        "quota": res_quota,
         "prompt_cache": {
             "cached_tokens": current_usage.get("cache_read_input_tokens", 0),
             "warm": bool(current_usage.get("cache_read_input_tokens", 0) > 0),
